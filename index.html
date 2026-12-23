@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#101426">
+  <title>NEXORA LUDO</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="bg-orb orb-a"></div><div class="bg-orb orb-b"></div>
+  <header class="topbar">
+    <a class="brand" href="#"><span class="brand-mark">N</span><span>NEXORA <b>LUDO</b></span></a>
+    <span class="online-pill"><i></i> ONLINE BOARD GAME</span>
+  </header>
+
+  <main>
+    <section id="home" class="screen">
+      <div class="hero">
+        <div class="eyebrow">ROLL. RACE. REPEAT.</div>
+        <h1>Your friends.<br><span>Your room.</span> Your win.</h1>
+        <p>Create a private room, share its code and play classic Ludo together. No account needed.</p>
+        <div class="home-actions">
+          <button id="createBtn" class="btn primary">Create private room <span>↗</span></button>
+          <div class="join-box">
+            <input id="roomInput" maxlength="6" placeholder="ENTER ROOM CODE" aria-label="Room code">
+            <button id="joinBtn" class="btn secondary">Join room</button>
+          </div>
+        </div>
+        <div class="feature-row"><span>✦ 2–4 players</span><span>✦ Guest play</span><span>✦ Private rooms</span></div>
+      </div>
+      <aside class="preview-card">
+        <div class="preview-head"><span>THE CLASSIC, REIMAGINED</span><span class="live-dot">● LIVE</span></div>
+        <div class="mini-board" aria-label="Ludo board preview">
+          <div class="yard red"><b></b><b></b><b></b><b></b></div><div class="path p1"></div><div class="yard green"><b></b><b></b><b></b><b></b></div>
+          <div class="path p2"></div><div class="center-star">✦</div><div class="path p3"></div>
+          <div class="yard yellow"><b></b><b></b><b></b><b></b></div><div class="path p4"></div><div class="yard blue"><b></b><b></b><b></b><b></b></div>
+        </div>
+        <div class="preview-foot"><span>MADE FOR GAME NIGHT</span><span>01 / 04</span></div>
+      </aside>
+    </section>
+
+    <section id="lobby" class="screen hidden">
+      <button class="back-btn" id="backHome">← Back</button>
+      <div class="lobby-card">
+        <div class="eyebrow">PRIVATE GAME ROOM</div>
+        <h2>Room <span id="roomCodeLabel">------</span></h2>
+        <p>Share this code with your friends. The host can start when at least 2 players have joined.</p>
+        <div class="code-line"><strong id="roomCode">------</strong><button id="copyCode" class="icon-btn" title="Copy room code">▣</button></div>
+        <div class="player-list" id="playerList"></div>
+        <div class="lobby-controls">
+          <label class="name-field">Your nickname<input id="nickname" maxlength="14" value="Player"></label>
+          <label class="name-field">Players<select id="capacity"><option value="2">2 players</option><option value="3">3 players</option><option value="4" selected>4 players</option></select></label>
+        </div>
+        <div class="lobby-buttons"><button id="startBtn" class="btn primary">Start game</button><button id="leaveBtn" class="btn secondary">Leave room</button></div>
+        <p id="lobbyStatus" class="status">Waiting for players…</p>
+      </div>
+    </section>
+
+    <section id="game" class="screen hidden">
+      <div class="game-top"><div><div class="eyebrow">NEXORA MATCH</div><h2>Room <span id="gameRoomCode"></span></h2></div><button id="exitGame" class="btn secondary small">Exit game</button></div>
+      <div class="game-layout">
+        <div class="board-wrap">
+          <div id="board" class="board" aria-label="Ludo board"></div>
+        </div>
+        <aside class="game-panel">
+          <div class="turn-card"><span class="eyebrow">CURRENT TURN</span><div id="turnName">Waiting…</div><div id="turnColor" class="turn-color"></div></div>
+          <div class="dice-card"><div id="dice" class="dice">⚄</div><button id="rollBtn" class="btn primary">Roll dice</button><p id="gameMessage">Roll a 6 to bring a token out.</p></div>
+          <div class="players-card"><span class="eyebrow">PLAYERS</span><div id="gamePlayers"></div></div>
+          <div class="rules-note">Classic starter rules · Roll 6 to leave base · Reach the finish with an exact roll.</div>
+        </aside>
+      </div>
+    </section>
+    <div id="toast" class="toast" role="status"></div>
+  </main>
+  <footer>© 2026 NEXORA GAMES <span>PLAY FAIR. HAVE FUN.</span></footer>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
