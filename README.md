@@ -1,39 +1,35 @@
-# NEXORA LUDO — starter project
+# NEXORA LUDO
 
-A responsive browser Ludo starter with private room codes, guest sign-in and Firebase Realtime Database sync.
+A responsive browser Ludo game with offline play against computer players and Firebase Realtime Database rooms.
 
-## Run locally
-Because this uses JavaScript modules, run it from a local web server (not by double-clicking `index.html`).
-- VS Code: install the Live Server extension, then choose **Open with Live Server**.
-- Or use any static local server.
+## Files
 
-## Enable real online rooms (Firebase)
-1. Go to https://console.firebase.google.com/ and create a project.
-2. Add a **Web app** and copy its Firebase config.
-3. In **Authentication → Sign-in method**, enable **Anonymous**.
-4. Create a **Realtime Database**.
-5. Paste the web app config into `firebase-config.js`. The `databaseURL` must match the URL shown in your Firebase console.
-6. For a quick private test, set these Realtime Database rules (do not use this open policy for a public production launch):
+Keep all five files together in the same published folder: `index.html`, `style.css`, `app.js`, `firebase-config.js`, and `README.md`.
+
+## Firebase setup for online rooms
+
+1. In Firebase Console, open **Authentication → Sign-in method** and enable **Anonymous**.
+2. Create or open a **Realtime Database** in the same Firebase project.
+3. Confirm `databaseURL` in `firebase-config.js` matches the Realtime Database URL shown in Firebase Console.
+4. For a private prototype test, rules can require sign-in:
 
 ```json
 {
   "rules": {
     "rooms": {
-      "$room": {
-        ".read": true,
-        ".write": true
-      }
+      ".read": "auth != null",
+      ".write": "auth != null"
     }
   }
 }
 ```
 
-These permissive rules are only for initial testing. Before sharing publicly, use authenticated, validated rules and move dice rolls / turn validation to trusted server-side logic. Client-side random dice and client-side move validation are prototype-only and can be tampered with.
+These are prototype rules, not production security. They allow any anonymously authenticated visitor to read and write room data. Before a public launch, use per-room membership validation and trusted server-side validation for dice and moves. Never publish database rules that allow unauthenticated public writes.
 
-## Publish free
-Upload the project folder to a GitHub repository and connect it to Netlify or Vercel. Keep `index.html`, `style.css`, `app.js`, and `firebase-config.js` in the published root.
+## Publish on GitHub Pages
 
-## Current MVP notes
-- The UI and room lobby are implemented.
-- Online room create/join and state sync use Firebase once configured.
-- The board/token movement is a starter implementation, not yet a fully rules-complete Ludo engine. It needs further testing for every route, finish lane, safe square and capture edge case before a public launch.
+Upload or replace the project files in the repository root, then enable **Settings → Pages → Deploy from a branch → main → / (root)**. After deployment, refresh the website.
+
+## Notes
+
+Offline play does not require Firebase. Online play requires a valid Firebase configuration, Anonymous Authentication, and Realtime Database rules. This is a playable prototype; additional testing is recommended for all Ludo edge cases before public competitive use.

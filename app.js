@@ -515,6 +515,7 @@ function startOfflineGame() {
   offlineMode = true;
   roomId = null;
   host = false;
+  uid = "local-human";
 
   const count = Math.max(
     1,
@@ -558,6 +559,7 @@ function startOfflineGame() {
     lastAction: "Offline game started. Your turn!"
   };
 
+  if ($("gameRoomCode")) $("gameRoomCode").textContent = "OFFLINE";
   show("game");
   renderGame();
 }
@@ -692,9 +694,11 @@ function getMovableTokens(player, dice) {
 }
 
 async function saveGame(updated) {
+  // Update this client immediately; Firebase listeners will keep other players in sync.
+  gameData = updated;
+  renderGame();
+
   if (offlineMode) {
-    gameData = updated;
-    renderGame();
     scheduleBotTurn();
     return;
   }
@@ -958,3 +962,272 @@ async function rollDice() {
 
   await processRoll(dice);
 }
+// ========================================
+// MOVE / TURN LOGIC
+// ========================================
+
+function cloneGame() {
+  return JSON.parse(JSON.stringify(gameData));
+}
+
+function nextTurn(state) {
+  state.turn = (state.turn + 1) % state.players.length;
+  state.rolled = false;
+  state.dice = null;
+}
+
+function getGlobalTrackIndex(player, position) {
+  if (position < 0 || position >= 52) return -1;
+  return (starts[player.color] + position) % 52;
+}
+
+function chooseBotToken(player, dice) {
+  const movable = getMovableTokens(player, dice);
+  if (!movable.length) return -1;
+
+  // Prefer finishing, capturing, then leaving the base.
+  let best = movable[0];
+  let bestScore = -Infinity;
+
+  for (const token of movable) {
+    const nextPosition = token.position === -1 ? 0 : token.position + dice;
+    let score = Math.random() * 0.2;
+
+    if (nextPosition === 57) score += 100;
+    if (token.position === -1 && dice === 6) score += 20;
+
+    const globalIndex = getGlobalTrackIndex(player, nextPosition);
+    if (globalIndex >= 0 && !safeSquares.includes(globalIndex)) {
+      const canCapture = gameData.players.some(other =>
+        other.uid !== player.uid && other.tokens.some(pos =>
+          getGlobalTrackIndex(other, pos) === globalIndex
+        )
+      );
+      if (canCapture) score += 35;
+    }
+
+    score += nextPosition >= 52 ? 8 : nextPosition / 10;
+    if (score > bestScore) {
+      bestScore = score;
+      best = token;
+    }
+  }
+
+  return best.index;
+}
+
+async function processRoll(dice) {
+  if (!gameData || gameData.winner || gameData.rolled) return;
+
+  const player = currentPlayer();
+  if (!player) return;
+
+  const state = cloneGame();
+  state.dice = dice;
+  state.rolled = true;
+  state.lastAction = `${player.name} rolled ${dice}.`;
+  await saveGame(state);
+
+  const movable = getMovableTokens(player, dice);
+  if (!movable.length) {
+    if (gameData) {
+      const passed = cloneGame();
+      passed.lastAction = `${player.name} has no valid move.`;
+      nextTurn(passed);
+      await saveGame(passed);
+    }
+    return;
+  }
+
+  if (player.isBot) {
+    const tokenIndex = chooseBotToken(player, dice);
+    await delay(650);
+    if (gameData && currentPlayer()?.uid === player.uid && gameData.rolled) {
+      await moveToken(player.uid, tokenIndex, true);
+    }
+  } else {
+    renderGame();
+  }
+}
+
+async function moveToken(playerUid, tokenIndex, botAction = false) {
+  if (!gameData || gameData.winner || !gameData.rolled) return;
+
+  const player = currentPlayer();
+  if (!player || player.uid !== playerUid) return;
+  if (player.isBot && !botAction) return;
+  if (!player.isBot && player.uid !== uid) return;
+
+  const position = player.tokens[tokenIndex];
+  if (typeof position !== "number" || !canMove(player, position, gameData.dice)) return;
+
+  const dice = gameData.dice;
+  const state = cloneGame();
+  const movingPlayer = state.players[state.turn];
+  const newPosition = position === -1 ? 0 : position + dice;
+  movingPlayer.tokens[tokenIndex] = newPosition;
+
+  let captured = false;
+  if (newPosition >= 0 && newPosition < 52) {
+    const absolute = (starts[movingPlayer.color] + newPosition) % 52;
+    if (!safeSquares.includes(absolute)) {
+      for (const other of state.players) {
+        if (other.uid === movingPlayer.uid) continue;
+        other.tokens = other.tokens.map(otherPosition => {
+          if (otherPosition < 0 || otherPosition >= 52) return otherPosition;
+          const otherAbsolute = (starts[other.color] + otherPosition) % 52;
+          if (otherAbsolute === absolute) {
+            captured = true;
+            return -1;
+          }
+          return otherPosition;
+        });
+      }
+    }
+  }
+
+  const finished = newPosition === 57;
+  const playerWon = movingPlayer.tokens.every(value => value === 57);
+  const extraTurn = dice === 6 || captured || finished;
+
+  if (playerWon) {
+    state.winner = movingPlayer.uid;
+    state.rolled = false;
+    state.lastAction = `${movingPlayer.name} wins the game!`;
+  } else {
+    state.rolled = false;
+    state.dice = null;
+    if (!extraTurn) nextTurn(state);
+    state.lastAction = `${movingPlayer.name} moved a token${captured ? " and captured an opponent" : ""}${finished ? " to home" : ""}.`;
+  }
+
+  await saveGame(state);
+}
+
+// ========================================
+// COMPUTER TURN SCHEDULER
+// ========================================
+
+function scheduleBotTurn() {
+  if (!gameData || gameData.winner) return;
+
+  const player = currentPlayer();
+  if (!player?.isBot) {
+    stopBotTimer();
+    return;
+  }
+
+  // In online rooms, only the host runs AI turns to avoid duplicate moves.
+  if (!offlineMode && !host) return;
+
+  const key = `${roomId || "offline"}:${gameData.turn}:${gameData.dice}:${gameData.rolled}`;
+  if (botScheduleKey === key || botBusy) return;
+
+  stopBotTimer();
+  botScheduleKey = key;
+  botBusy = true;
+
+  botTimer = setTimeout(async () => {
+    try {
+      if (!gameData || gameData.winner) return;
+      const current = currentPlayer();
+      if (!current?.isBot) return;
+
+      if (!gameData.rolled) {
+        await delay(450);
+        const dice = 1 + Math.floor(Math.random() * 6);
+        await processRoll(dice);
+      }
+    } catch (error) {
+      console.error("AI turn error:", error);
+      toast("Computer player encountered an error.");
+    } finally {
+      botBusy = false;
+      botTimer = null;
+      // processRoll/moveToken triggers a render and schedules the next bot turn.
+      if (gameData && currentPlayer()?.isBot && !gameData.winner && !gameData.rolled) {
+        scheduleBotTurn();
+      }
+    }
+  }, 500);
+}
+
+// ========================================
+// BUTTONS AND PAGE INITIALIZATION
+// ========================================
+
+function bindButton(id, handler) {
+  const element = $(id);
+  if (element) element.addEventListener("click", async event => {
+    event.preventDefault();
+    try {
+      await handler();
+    } catch (error) {
+      console.error(`${id} handler error:`, error);
+      toast(error?.message || "Something went wrong. Please try again.");
+    }
+  });
+}
+
+bindButton("offlineBtn", startOfflineGame);
+bindButton("createBtn", createRoom);
+bindButton("joinBtn", joinRoom);
+bindButton("startBtn", startGame);
+bindButton("rollBtn", rollDice);
+bindButton("backHome", () => leaveRoom());
+bindButton("leaveBtn", () => leaveRoom());
+bindButton("exitGame", () => leaveRoom());
+
+bindButton("copyCode", async () => {
+  if (!roomId) return;
+  try {
+    await navigator.clipboard.writeText(roomId);
+    toast("Room code copied.");
+  } catch {
+    toast(`Room code: ${roomId}`);
+  }
+});
+
+if ($("onlineBotCount")) {
+  $("onlineBotCount").addEventListener("change", renderLobby);
+}
+
+if ($("capacity")) {
+  $("capacity").addEventListener("change", async () => {
+    if (!host || !db || !roomId) return;
+    const capacity = Number($("capacity").value);
+    const playerCount = Object.keys(roomData?.players || {}).length;
+    if (capacity < playerCount) {
+      toast("Capacity cannot be lower than the current player count.");
+      $("capacity").value = roomData?.capacity || 4;
+      return;
+    }
+    try {
+      await update(ref(db, `rooms/${roomId}`), { capacity });
+    } catch (error) {
+      console.error(error);
+      toast("Could not update room capacity.");
+    }
+  });
+}
+
+if ($("roomInput")) {
+  $("roomInput").addEventListener("input", event => {
+    event.target.value = event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+  });
+}
+
+// Keep the page usable if Firebase is unavailable: offline mode does not need it.
+window.addEventListener("error", event => {
+  console.error("NEXORA LUDO runtime error:", event.error || event.message);
+});
+
+window.addEventListener("unhandledrejection", event => {
+  console.error("NEXORA LUDO async error:", event.reason);
+});
+
+if ($("colorPreview") && $("playerColor")) {
+  $("colorPreview").style.background = $("playerColor").value;
+}
+
+show("home");

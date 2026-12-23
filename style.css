@@ -784,3 +784,15 @@ footer {
     scroll-behavior: auto !important;
   }
 }
+
+
+/* Active turn highlight */
+.game-player.active {
+  color: #ffffff;
+  background: #8067ff18;
+  border-radius: 9px;
+  padding-left: 9px;
+  padding-right: 9px;
+}
+
+.game-player.active b { color: #b9aaff; }
