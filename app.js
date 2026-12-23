@@ -1,4 +1,6 @@
+
 // @ts-nocheck
+
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
 
 import {
@@ -18,9 +20,8 @@ import {
 
 import { firebaseConfig } from "./firebase-config.js";
 
-
 // ========================================
-// NEXORA LUDO - MAIN CONFIGURATION
+// NEXORA LUDO - CONFIGURATION
 // ========================================
 
 const $ = id => document.getElementById(id);
@@ -33,6 +34,13 @@ const colorHex = {
   yellow: "#f4c94f",
   blue: "#5d91ff"
 };
+
+const botColors = [
+  "#ff795e",
+  "#40d6bd",
+  "#f2c94c",
+  "#9b83ff"
+];
 
 const path = [
   [6,1],[6,2],[6,3],[6,4],[6,5],
@@ -55,6 +63,37 @@ const starts = {
   blue: 39
 };
 
+const safeSquares = [0, 8, 13, 21, 26, 34, 39, 47];
+
+const homePaths = {
+  red: [
+    [7,1],[7,2],[7,3],[7,4],[7,5]
+  ],
+  green: [
+    [1,7],[2,7],[3,7],[4,7],[5,7]
+  ],
+  yellow: [
+    [7,13],[7,12],[7,11],[7,10],[7,9]
+  ],
+  blue: [
+    [13,7],[12,7],[11,7],[10,7],[9,7]
+  ]
+};
+
+const spots = {
+  red: [
+    [1,1],[1,4],[4,1],[4,4]
+  ],
+  green: [
+    [1,10],[1,13],[4,10],[4,13]
+  ],
+  yellow: [
+    [10,10],[10,13],[13,10],[13,13]
+  ],
+  blue: [
+    [10,1],[10,4],[13,1],[13,4]
+  ]
+};
 
 // ========================================
 // GLOBAL VARIABLES
@@ -73,39 +112,43 @@ let roomData = null;
 let gameData = null;
 
 let host = false;
+let offlineMode = false;
+
 let toastTimer = null;
-
+let botTimer = null;
+let botBusy = false;
+let botScheduleKey = null;
 
 // ========================================
-// UI HELPERS
+// HELPERS
 // ========================================
 
-function toast(msg) {
+function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function toast(message) {
   const element = $("toast");
-
   if (!element) return;
 
-  element.textContent = msg;
+  element.textContent = message;
   element.classList.add("show");
 
   clearTimeout(toastTimer);
 
   toastTimer = setTimeout(() => {
     element.classList.remove("show");
-  }, 2400);
+  }, 2600);
 }
 
-
 function show(id) {
-  ["home", "lobby", "game"].forEach(x => {
-    const element = $(x);
-
+  ["home", "lobby", "game"].forEach(screen => {
+    const element = $(screen);
     if (element) {
-      element.classList.toggle("hidden", x !== id);
+      element.classList.toggle("hidden", screen !== id);
     }
   });
 }
-
 
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, char => ({
@@ -117,9 +160,54 @@ function escapeHtml(value) {
   })[char]);
 }
 
+function getName() {
+  return ($("nickname")?.value || "Player")
+    .trim()
+    .slice(0, 14) || "Player";
+}
+
+function getSelectedColor() {
+  const value = $("playerColor")?.value || "#8067ff";
+
+  return /^#[0-9a-fA-F]{6}$/.test(value)
+    ? value.toLowerCase()
+    : "#8067ff";
+}
+
+function playerColor(player) {
+  return player?.customColor || colorHex[player?.color] || "#888888";
+}
+
+function makeCode() {
+  return Math.random()
+    .toString(36)
+    .slice(2, 8)
+    .toUpperCase();
+}
+
+function playerObj(name, color, customColor) {
+  return {
+    uid,
+    name: (name || "Player").trim().slice(0, 14) || "Player",
+    color,
+    customColor,
+    isBot: false,
+    joinedAt: Date.now()
+  };
+}
+
+function stopBotTimer() {
+  if (botTimer) {
+    clearTimeout(botTimer);
+    botTimer = null;
+  }
+
+  botBusy = false;
+  botScheduleKey = null;
+}
 
 // ========================================
-// FIREBASE CONNECTION
+// FIREBASE
 // ========================================
 
 function configReady() {
@@ -131,22 +219,13 @@ function configReady() {
   );
 }
 
-
 async function boot() {
-
   if (!configReady()) {
     toast("Firebase configuration is missing.");
-
-    if ($("lobbyStatus")) {
-      $("lobbyStatus").textContent =
-        "Please configure Firebase first.";
-    }
-
     return false;
   }
 
   try {
-
     if (!app) {
       app = initializeApp(firebaseConfig);
       auth = getAuth(app);
@@ -161,55 +240,37 @@ async function boot() {
     }
 
     return true;
-
   } catch (error) {
-
-    console.error("Firebase Error:", error);
-
+    console.error("Firebase error:", error);
     toast("Firebase connection failed.");
-
     return false;
   }
 }
 
-
 // ========================================
-// PLAYER SYSTEM
+// COLOR PICKER
 // ========================================
 
-function makeCode() {
-  return Math.random()
-    .toString(36)
-    .slice(2, 8)
-    .toUpperCase();
+if ($("playerColor")) {
+  $("playerColor").addEventListener("input", event => {
+    const color = event.target.value;
+
+    if ($("colorPreview")) {
+      $("colorPreview").style.background = color;
+    }
+  });
 }
-
-
-function playerObj(name, color) {
-  return {
-    uid: uid,
-    name: (name || "Player").trim().slice(0, 14) || "Player",
-    color: color,
-    joinedAt: Date.now()
-  };
-}
-
 
 // ========================================
 // ROOM SYSTEM
 // ========================================
 
 function subscribeRoom() {
-
-  if (roomUnsub) {
-    roomUnsub();
-  }
+  if (roomUnsub) roomUnsub();
 
   roomUnsub = onValue(
     ref(db, `rooms/${roomId}`),
-
     snapshot => {
-
       roomData = snapshot.val();
 
       if (!roomData) {
@@ -223,112 +284,119 @@ function subscribeRoom() {
       if (roomData.status === "playing") {
         enterGame();
       }
+    },
+    error => {
+      console.error(error);
+      toast("Room connection error.");
     }
   );
 }
 
-
 function renderLobby() {
-
   if (!roomData) return;
 
-  $("roomCode").textContent = roomId;
-  $("roomCodeLabel").textContent = roomId;
+  if ($("roomCode")) $("roomCode").textContent = roomId;
+  if ($("roomCodeLabel")) $("roomCodeLabel").textContent = roomId;
 
-  $("capacity").value = roomData.capacity || 4;
+  if ($("capacity")) {
+    $("capacity").value = roomData.capacity || 4;
+    $("capacity").disabled = !host;
+  }
 
   const players = Object.values(roomData.players || {});
 
-  $("playerList").innerHTML = "";
+  if ($("playerList")) {
+    $("playerList").innerHTML = "";
 
-  colors.forEach(color => {
+    colors.forEach(color => {
+      const player = players.find(p => p.color === color);
+      const element = document.createElement("div");
 
-    const player = players.find(p => p.color === color);
+      element.className = "player-slot";
 
-    const element = document.createElement("div");
+      const dot = document.createElement("span");
+      dot.className = "dot";
+      dot.style.background = player
+        ? playerColor(player)
+        : colorHex[color];
 
-    element.className = "player-slot";
+      const label = document.createElement("span");
+      label.textContent = color.toUpperCase();
 
-    element.innerHTML = `
-      <span class="dot"
-        style="background:${colorHex[color]}">
-      </span>
+      const name = document.createElement("b");
+      name.textContent = player
+        ? player.name
+        : "Waiting for player...";
 
-      ${color.toUpperCase()}
+      element.append(dot, label, name);
+      $("playerList").append(element);
+    });
+  }
 
-      <b>
-        ${player
-          ? escapeHtml(player.name)
-          : "Waiting for player..."}
-      </b>
-    `;
+  const botCount = Number($("onlineBotCount")?.value || 0);
+  const capacity = Number(roomData.capacity || 4);
 
-    $("playerList").append(element);
-  });
+  const total = players.length + (host ? botCount : 0);
 
-  $("startBtn").disabled =
-    !host ||
-    players.length < 2 ||
-    roomData.status === "playing";
+  if ($("startBtn")) {
+    $("startBtn").disabled =
+      !host ||
+      players.length < 1 ||
+      total > capacity ||
+      roomData.status === "playing";
+  }
 
-  $("lobbyStatus").textContent = host
-    ? "You are the host. Start when everyone has joined."
-    : "Waiting for the host to start...";
+  if ($("lobbyStatus")) {
+    $("lobbyStatus").textContent = host
+      ? "You are the host. Invite players or add AI players."
+      : "Waiting for the host to start...";
+  }
 }
-
 
 // ========================================
 // CREATE ROOM
 // ========================================
 
 async function createRoom() {
-
   if (!await boot()) return;
 
   host = true;
+  offlineMode = false;
   roomId = makeCode();
 
   const player = playerObj(
-    $("nickname").value,
-    "red"
+    getName(),
+    "red",
+    getSelectedColor()
   );
 
   const data = {
     host: uid,
-    capacity: Number($("capacity").value),
+    capacity: Number($("capacity")?.value || 4),
     status: "waiting",
     createdAt: Date.now(),
-
     players: {
       [uid]: player
     }
   };
 
   try {
-
-    await set(
-      ref(db, `rooms/${roomId}`),
-      data
-    );
+    await set(ref(db, `rooms/${roomId}`), data);
 
     subscribeRoom();
     show("lobby");
-
   } catch (error) {
-
     console.error(error);
     toast("Could not create room: " + error.message);
   }
 }
-
 
 // ========================================
 // JOIN ROOM
 // ========================================
 
 async function joinRoom() {
-
-  const code = $("roomInput").value
+  const code = ($("roomInput")?.value || "")
     .trim()
     .toUpperCase();
 
@@ -341,11 +409,10 @@ async function joinRoom() {
 
   roomId = code;
   host = false;
-
-  const roomRef = ref(db, `rooms/${roomId}`);
+  offlineMode = false;
 
   try {
-
+    const roomRef = ref(db, `rooms/${roomId}`);
     const snapshot = await get(roomRef);
 
     if (!snapshot.exists()) {
@@ -373,30 +440,37 @@ async function joinRoom() {
     );
 
     if (!color) {
-      throw Error("No player color available.");
+      throw Error("No player seat available.");
+    }
+
+    const chosenColor = getSelectedColor();
+
+    if (players.some(
+      p => playerColor(p).toLowerCase() === chosenColor
+    )) {
+      throw Error("This color is already taken. Choose another color.");
     }
 
     await set(
       ref(db, `rooms/${roomId}/players/${uid}`),
-      playerObj($("nickname").value, color)
+      playerObj(getName(), color, chosenColor)
     );
 
     subscribeRoom();
     show("lobby");
-
   } catch (error) {
-
     console.error(error);
     toast(error.message);
+    roomId = null;
   }
 }
 
-
 // ========================================
-// LEAVE ROOM
+// LEAVE ROOM / GAME
 // ========================================
 
 async function leaveRoom(returnHome = true) {
+  stopBotTimer();
 
   if (roomUnsub) {
     roomUnsub();
@@ -408,20 +482,15 @@ async function leaveRoom(returnHome = true) {
     gameUnsub = null;
   }
 
-  if (db && uid && roomId) {
-
+  if (!offlineMode && db && uid && roomId) {
     try {
-
-      await remove(
-        ref(db, `rooms/${roomId}/players/${uid}`)
-      );
-
       if (host) {
+        await remove(ref(db, `rooms/${roomId}`));
+      } else {
         await remove(
-          ref(db, `rooms/${roomId}`)
+          ref(db, `rooms/${roomId}/players/${uid}`)
         );
       }
-
     } catch (error) {
       console.error("Leave room error:", error);
     }
@@ -431,30 +500,117 @@ async function leaveRoom(returnHome = true) {
   roomData = null;
   gameData = null;
   host = false;
+  offlineMode = false;
 
-  if (returnHome) {
-    show("home");
-  }
+  if (returnHome) show("home");
 }
 
+// ========================================
+// OFFLINE GAME
+// ========================================
+
+function startOfflineGame() {
+  stopBotTimer();
+
+  offlineMode = true;
+  roomId = null;
+  host = false;
+
+  const count = Math.max(
+    1,
+    Math.min(3, Number($("botCount")?.value || 1))
+  );
+
+  const difficulty = $("difficulty")?.value || "medium";
+
+  const human = {
+    uid: "local-human",
+    name: getName(),
+    color: "red",
+    customColor: getSelectedColor(),
+    isBot: false,
+    tokens: [-1, -1, -1, -1]
+  };
+
+  const bots = [];
+
+  for (let i = 0; i < count; i++) {
+    const color = colors[i + 1];
+
+    bots.push({
+      uid: `offline-bot-${i + 1}`,
+      name: `NEXORA AI ${i + 1}`,
+      color,
+      customColor: botColors[i],
+      isBot: true,
+      difficulty,
+      tokens: [-1, -1, -1, -1]
+    });
+  }
+
+  gameData = {
+    turn: 0,
+    dice: null,
+    rolled: false,
+    winner: null,
+    difficulty,
+    players: [human, ...bots],
+    lastAction: "Offline game started. Your turn!"
+  };
+
+  show("game");
+  renderGame();
+}
 
 // ========================================
-// START GAME
+// START ONLINE GAME
 // ========================================
 
 async function startGame() {
-
   if (!host || !roomData) return;
 
-  const players = Object.values(
-    roomData.players || {}
-  ).sort(
-    (a, b) => colors.indexOf(a.color) - colors.indexOf(b.color)
+  const players = Object.values(roomData.players || {})
+    .sort((a, b) =>
+      colors.indexOf(a.color) - colors.indexOf(b.color)
+    );
+
+  const botCount = Math.max(
+    0,
+    Math.min(2, Number($("onlineBotCount")?.value || 0))
   );
 
-  if (players.length < 2) {
+  const capacity = Number(roomData.capacity || 4);
+
+  if (players.length + botCount > capacity) {
+    toast("Not enough room for these AI players.");
+    return;
+  }
+
+  if (players.length + botCount < 2) {
     toast("At least 2 players are required.");
     return;
+  }
+
+  const usedSeats = players.map(p => p.color);
+  const freeSeats = colors.filter(c => !usedSeats.includes(c));
+
+  const allPlayers = players.map(player => ({
+    ...player,
+    tokens: [-1, -1, -1, -1]
+  }));
+
+  for (let i = 0; i < botCount; i++) {
+    const color = freeSeats[i];
+
+    allPlayers.push({
+      uid: `bot-${roomId}-${i + 1}`,
+      name: `NEXORA AI ${i + 1}`,
+      color,
+      customColor: botColors[i],
+      isBot: true,
+      difficulty: $("difficulty")?.value || "medium",
+      tokens: [-1, -1, -1, -1]
+    });
   }
 
   const state = {
@@ -462,170 +618,191 @@ async function startGame() {
     dice: null,
     rolled: false,
     winner: null,
-
-    players: players.map(player => ({
-      ...player,
-      tokens: [-1, -1, -1, -1]
-    })),
-
-    lastAction: "Game started. Red begins."
+    players: allPlayers,
+    lastAction: "Game started!"
   };
 
   try {
+    await set(ref(db, `rooms/${roomId}/game`), state);
 
     await update(
       ref(db, `rooms/${roomId}`),
       { status: "playing" }
     );
-
-    await set(
-      ref(db, `rooms/${roomId}/game`),
-      state
-    );
-
   } catch (error) {
-
     console.error(error);
     toast("Could not start game: " + error.message);
   }
 }
-
 
 // ========================================
 // ENTER GAME
 // ========================================
 
 function enterGame() {
-
   if (!roomData || !roomData.game) return;
 
-  if (gameUnsub) {
-    gameUnsub();
-  }
+  if (gameUnsub) return;
 
   gameUnsub = onValue(
     ref(db, `rooms/${roomId}/game`),
-
     snapshot => {
-
       gameData = snapshot.val();
 
       if (gameData) {
         show("game");
         renderGame();
+        scheduleBotTurn();
       }
+    },
+    error => {
+      console.error(error);
+      toast("Game connection error.");
     }
   );
 
-  $("gameRoomCode").textContent = roomId;
+  if ($("gameRoomCode")) {
+    $("gameRoomCode").textContent = roomId;
+  }
 }
 
-
 // ========================================
-// CURRENT PLAYER
+// GAME STATE
 // ========================================
 
 function currentPlayer() {
-
-  if (!gameData || !gameData.players) {
-    return null;
-  }
-
+  if (!gameData?.players) return null;
   return gameData.players[gameData.turn];
 }
 
+function canMove(player, position, dice) {
+  if (position === -1) return dice === 6;
+
+  return (
+    position >= 0 &&
+    position < 57 &&
+    position + dice <= 57
+  );
+}
+
+function getMovableTokens(player, dice) {
+  return player.tokens
+    .map((position, index) => ({ position, index }))
+    .filter(token => canMove(player, token.position, dice));
+}
+
+async function saveGame(updated) {
+  if (offlineMode) {
+    gameData = updated;
+    renderGame();
+    scheduleBotTurn();
+    return;
+  }
+
+  if (!roomId || !db) return;
+
+  await set(ref(db, `rooms/${roomId}/game`), updated);
+}
 
 // ========================================
 // GAME UI
 // ========================================
 
 function renderGame() {
-
   if (!gameData) return;
 
   const player = currentPlayer();
 
-  $("turnName").textContent =
-    player?.name || "—";
+  if ($("turnName")) {
+    $("turnName").textContent = player?.name || "—";
+  }
 
-  $("turnColor").style.background =
-    colorHex[player?.color] || "#888";
+  if ($("turnColor")) {
+    $("turnColor").style.background = playerColor(player);
+  }
 
-  $("dice").textContent = gameData.dice
-    ? ["", "⚀", "⚁", "⚂", "⚃", "⚄", "⚅"][gameData.dice]
-    : "⚄";
+  if ($("dice")) {
+    $("dice").textContent = gameData.dice
+      ? ["", "⚀", "⚁", "⚂", "⚃", "⚄", "⚅"][gameData.dice]
+      : "⚄";
+  }
 
-  $("rollBtn").disabled =
-    !!gameData.winner ||
-    gameData.rolled ||
-    player?.uid !== uid;
+  if ($("rollBtn")) {
+    $("rollBtn").disabled =
+      !!gameData.winner ||
+      gameData.rolled ||
+      !player ||
+      player.isBot ||
+      player.uid !== uid;
+  }
 
-  $("gameMessage").textContent =
-    gameData.lastAction || "Roll the dice.";
+  if ($("gameMessage")) {
+    $("gameMessage").textContent =
+      gameData.lastAction || "Roll the dice.";
+  }
 
   const list = $("gamePlayers");
 
-  list.innerHTML = "";
+  if (list) {
+    list.innerHTML = "";
 
-  gameData.players.forEach(player => {
+    gameData.players.forEach((p, index) => {
+      const element = document.createElement("div");
+      element.className = "game-player";
 
-    const element = document.createElement("div");
+      const label = document.createElement("span");
+      const dot = document.createElement("span");
 
-    element.className = "game-player";
+      dot.className = "dot";
+      dot.style.display = "inline-block";
+      dot.style.width = "9px";
+      dot.style.height = "9px";
+      dot.style.borderRadius = "50%";
+      dot.style.background = playerColor(p);
+      dot.style.marginRight = "7px";
 
-    element.innerHTML = `
-      <span>
-        <span class="dot"
-          style="
-            display:inline-block;
-            width:8px;
-            height:8px;
-            border-radius:50%;
-            background:${colorHex[player.color]};
-            margin-right:7px;
-          ">
-        </span>
+      label.append(dot);
+      label.append(
+        document.createTextNode(
+          p.name + (p.isBot ? " (AI)" : "")
+        )
+      );
 
-        ${escapeHtml(player.name)}
-      </span>
+      const score = document.createElement("b");
+      score.textContent =
+        `${p.tokens.filter(t => t === 57).length}/4 home`;
 
-      <b>
-        ${player.tokens.filter(t => t === 57).length}/4 home
-      </b>
-    `;
+      element.append(label, score);
 
-    list.append(element);
-  });
+      if (index === gameData.turn) {
+        element.classList.add("active");
+      }
+
+      list.append(element);
+    });
+  }
 
   drawBoard();
 }
 
-
 // ========================================
-// DRAW LUDO BOARD
+// DRAW BOARD
 // ========================================
 
 function drawBoard() {
-
   const board = $("board");
+  if (!board) return;
 
   board.innerHTML = "";
 
   const cells = new Map();
 
   path.forEach((position, index) => {
-
-    const [row, column] = position;
-
-    cells.set(
-      `${row},${column}`,
-      {
-        type: "track",
-        index: index
-      }
-    );
+    cells.set(`${position[0]},${position[1]}`, {
+      type: "track",
+      index
+    });
   });
-
 
   const yards = {
     red: [0, 0],
@@ -634,60 +811,44 @@ function drawBoard() {
     blue: [9, 0]
   };
 
-
   Object.entries(yards).forEach(([color, position]) => {
-
     const [startRow, startColumn] = position;
 
     for (let row = startRow; row < startRow + 6; row++) {
-
       for (
         let column = startColumn;
         column < startColumn + 6;
         column++
       ) {
-
-        cells.set(
-          `${row},${column}`,
-          { type: color }
-        );
+        cells.set(`${row},${column}`, { type: color });
       }
     }
   });
 
-
-  // Create 15 x 15 board
+  const boardCells = [];
 
   for (let row = 0; row < 15; row++) {
-
     for (let column = 0; column < 15; column++) {
-
       const element = document.createElement("div");
-
       element.className = "cell";
 
       const info = cells.get(`${row},${column}`);
 
       if (info) {
-
         element.classList.add(info.type);
 
         if (
           info.type === "track" &&
-          [0, 8, 13, 21, 26, 34, 39, 47].includes(info.index)
+          safeSquares.includes(info.index)
         ) {
           element.classList.add("safe");
         }
       }
 
-
       if (
-        row >= 6 &&
-        row <= 8 &&
-        column >= 6 &&
-        column <= 8
+        row >= 6 && row <= 8 &&
+        column >= 6 && column <= 8
       ) {
-
         element.classList.add("home");
 
         if (row === 7 && column === 7) {
@@ -696,371 +857,104 @@ function drawBoard() {
       }
 
       board.append(element);
+      boardCells.push(element);
     }
   }
 
-
-  // Token positions
-
-  const spots = {
-
-    red: [
-      [1, 1], [1, 4],
-      [4, 1], [4, 4]
-    ],
-
-    green: [
-      [1, 10], [1, 13],
-      [4, 10], [4, 13]
-    ],
-
-    yellow: [
-      [10, 10], [10, 13],
-      [13, 10], [13, 13]
-    ],
-
-    blue: [
-      [10, 1], [10, 4],
-      [13, 1], [13, 4]
-    ]
-  };
-
-
-  const homePaths = {
-
-    red: [
-      [7, 1], [7, 2], [7, 3],
-      [7, 4], [7, 5]
-    ],
-
-    green: [
-      [1, 7], [2, 7], [3, 7],
-      [4, 7], [5, 7]
-    ],
-
-    yellow: [
-      [7, 13], [7, 12], [7, 11],
-      [7, 10], [7, 9]
-    ],
-
-    blue: [
-      [13, 7], [12, 7], [11, 7],
-      [10, 7], [9, 7]
-    ]
-  };
-
-
-  // Draw player tokens
+  const cellAt = (row, column) =>
+    boardCells[row * 15 + column];
 
   gameData.players.forEach(player => {
-
     player.tokens.forEach((position, tokenIndex) => {
-
       let cell = null;
 
       if (position >= 0 && position < 52) {
-
         const absolute =
           (starts[player.color] + position) % 52;
 
         const [row, column] = path[absolute];
-
-        cell = board.children[row * 15 + column];
+        cell = cellAt(row, column);
 
       } else if (position === -1) {
-
-        const [row, column] =
-          spots[player.color][tokenIndex];
-
-        cell = board.children[row * 15 + column];
+        const [row, column] = spots[player.color][tokenIndex];
+        cell = cellAt(row, column);
 
       } else if (position >= 52 && position < 57) {
-
         const [row, column] =
           homePaths[player.color][position - 52];
 
-        cell = board.children[row * 15 + column];
+        cell = cellAt(row, column);
+
+      } else if (position === 57) {
+        cell = cellAt(7, 7);
       }
 
+      if (!cell) return;
 
-      if (cell) {
+      const token = document.createElement("button");
+      token.className = `token ${player.color}`;
+      token.style.background = playerColor(player);
+      token.style.borderColor = "rgba(255,255,255,.85)";
+      token.title = `${player.name} token ${tokenIndex + 1}`;
+      token.setAttribute("aria-label", token.title);
 
-        const token = document.createElement("button");
+      const isCurrentHuman =
+        !player.isBot &&
+        player.uid === uid &&
+        player.uid === currentPlayer()?.uid;
 
-        token.className = `token ${player.color}`;
-
-        token.title =
-          `${player.name} token ${tokenIndex + 1}`;
-
-        if (
-          player.uid === uid &&
-          gameData.rolled &&
-          !gameData.winner
-        ) {
-          token.classList.add("selectable");
-        }
-
-        token.addEventListener("click", () => {
-          moveToken(player.uid, tokenIndex);
-        });
-
-        cell.append(token);
+      if (
+        isCurrentHuman &&
+        gameData.rolled &&
+        !gameData.winner &&
+        canMove(player, position, gameData.dice)
+      ) {
+        token.classList.add("selectable");
       }
 
+      token.addEventListener("click", () => {
+        moveToken(player.uid, tokenIndex);
+      });
+
+      cell.append(token);
     });
-
   });
-
 }
-
 
 // ========================================
 // ROLL DICE
 // ========================================
 
 async function rollDice() {
-
   if (!gameData || gameData.winner) return;
-
-  const player = currentPlayer();
-
-  if (!player || player.uid !== uid || gameData.rolled) {
-    return;
-  }
-
-  const dice = 1 + Math.floor(Math.random() * 6);
-
-  const movable = player.tokens
-    .map((value, index) => ({
-      value,
-      index
-    }))
-    .filter(token => {
-
-      if (token.value === -1) {
-        return dice === 6;
-      }
-
-      return (
-        token.value >= 0 &&
-        token.value < 57 &&
-        token.value + dice <= 57
-      );
-    });
-
-
-  if (movable.length === 0) {
-
-    const next =
-      (gameData.turn + 1) % gameData.players.length;
-
-    await update(
-      ref(db, `rooms/${roomId}/game`),
-      {
-        dice: dice,
-        rolled: false,
-        turn: next,
-        lastAction:
-          `${player.name} rolled ${dice}. No valid move.`
-      }
-    );
-
-    return;
-  }
-
-
-  await update(
-    ref(db, `rooms/${roomId}/game`),
-    {
-      dice: dice,
-      rolled: true,
-      lastAction:
-        `${player.name} rolled ${dice}. Choose a token.`
-    }
-  );
-}
-
-
-// ========================================
-// MOVE TOKEN
-// ========================================
-
-async function moveToken(playerUid, index) {
-
-  if (!gameData || !gameData.rolled) return;
 
   const player = currentPlayer();
 
   if (
     !player ||
+    player.isBot ||
     player.uid !== uid ||
-    player.uid !== playerUid
-  ) {
-    return;
+    gameData.rolled
+  ) return;
+
+  if ($("dice")) {
+    $("dice").classList.add("rolling");
   }
 
-  const oldPosition = player.tokens[index];
+  await delay(650);
 
-  const dice = gameData.dice;
-
-  if (oldPosition === -1 && dice !== 6) return;
-
-  if (
-    oldPosition >= 0 &&
-    oldPosition + dice > 57
-  ) {
-    return;
+  if ($("dice")) {
+    $("dice").classList.remove("rolling");
   }
 
+  // Check state again after animation
+  if (!gameData || gameData.winner) return;
 
-  const players = gameData.players.map(player => ({
-    ...player,
-    tokens: [...player.tokens]
-  }));
+  const current = currentPlayer();
 
+  if (!current || current.uid !== uid || gameData.rolled) return;
 
-  const me = players[gameData.turn];
+  const dice = 1 + Math.floor(Math.random() * 6);
 
-  me.tokens[index] =
-    oldPosition === -1
-      ? 0
-      : oldPosition + dice;
-
-
-  let message = `${me.name} moved a token.`;
-
-
-  // Capture opponent token
-
-  const newPosition = me.tokens[index];
-
-  if (newPosition >= 0 && newPosition < 52) {
-
-    const absolute =
-      (starts[me.color] + newPosition) % 52;
-
-    const safeSquares = [
-      0, 8, 13, 21, 26, 34, 39, 47
-    ];
-
-    if (!safeSquares.includes(absolute)) {
-
-      players.forEach((other, playerIndex) => {
-
-        if (playerIndex === gameData.turn) return;
-
-        other.tokens = other.tokens.map(position => {
-
-          if (
-            position >= 0 &&
-            position < 52 &&
-            (starts[other.color] + position) % 52 === absolute
-          ) {
-
-            message =
-              `${me.name} captured ${other.name}'s token!`;
-
-            return -1;
-          }
-
-          return position;
-        });
-      });
-    }
-  }
-
-
-  // Winner check
-
-  const won = me.tokens.every(
-    position => position === 57
-  );
-
-
-  const extraTurn = dice === 6 || won;
-
-  const nextTurn = extraTurn
-    ? gameData.turn
-    : (gameData.turn + 1) % players.length;
-
-
-  const updated = {
-
-    ...gameData,
-
-    players: players,
-
-    turn: nextTurn,
-
-    dice: null,
-
-    rolled: false,
-
-    winner: won ? uid : null,
-
-    lastAction: won
-      ? `${me.name} wins the game!`
-      : message
-  };
-
-
-  try {
-
-    await set(
-      ref(db, `rooms/${roomId}/game`),
-      updated
-    );
-
-  } catch (error) {
-
-    console.error(error);
-
-    toast("Move failed: " + error.message);
-  }
+  await processRoll(dice);
 }
-
-
-// ========================================
-// BUTTON EVENT LISTENERS
-// ========================================
-
-$("createBtn").onclick = createRoom;
-
-$("joinBtn").onclick = joinRoom;
-
-
-$("roomInput").addEventListener("input", event => {
-
-  event.target.value = event.target.value
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, "");
-
-});
-
-
-$("copyCode").onclick = () => {
-
-  if (!roomId) return;
-
-  navigator.clipboard.writeText(roomId)
-    .then(() => toast("Room code copied!"))
-    .catch(() => toast("Could not copy room code."));
-};
-
-
-$("startBtn").onclick = startGame;
-
-$("backHome").onclick = () => leaveRoom();
-
-$("leaveBtn").onclick = () => leaveRoom();
-
-$("rollBtn").onclick = rollDice;
-
-$("exitGame").onclick = () => leaveRoom();
-
-
-// ========================================
-// NEXORA LUDO INITIALIZED
-// ========================================
-
-console.log("NEXORA LUDO initialized successfully.");
