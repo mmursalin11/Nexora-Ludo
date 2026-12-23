@@ -15,7 +15,8 @@ import {
   get,
   update,
   onValue,
-  remove
+  remove,
+  push
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
 
 import { firebaseConfig } from "./firebase-config.js";
@@ -107,6 +108,9 @@ let uid = null;
 let roomId = null;
 let roomUnsub = null;
 let gameUnsub = null;
+let chatUnsub = null;
+const chatTimers = new Map();
+const chatMessages = new Map();
 
 let roomData = null;
 let gameData = null;
@@ -118,6 +122,7 @@ let toastTimer = null;
 let botTimer = null;
 let botBusy = false;
 let botScheduleKey = null;
+let diceRolling = false;
 
 // ========================================
 // HELPERS
@@ -178,11 +183,19 @@ function playerColor(player) {
   return player?.customColor || colorHex[player?.color] || "#888888";
 }
 
+function secureRandomInt(min, max) {
+  // Rejection sampling avoids modulo bias; Web Crypto is used for fair rolls.
+  const range = max - min + 1;
+  const limit = Math.floor(0x100000000 / range) * range;
+  const values = new Uint32Array(1);
+  do { crypto.getRandomValues(values); } while (values[0] >= limit);
+  return min + (values[0] % range);
+}
+
+function rollFairDie() { return secureRandomInt(1, 6); }
+
 function makeCode() {
-  return Math.random()
-    .toString(36)
-    .slice(2, 8)
-    .toUpperCase();
+  return Array.from({length: 6}, () => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'[secureRandomInt(0,35)]).join('');
 }
 
 function playerObj(name, color, customColor) {
@@ -435,9 +448,9 @@ async function joinRoom() {
       throw Error("You are already in this room.");
     }
 
-    const color = colors.find(
-      c => !players.some(p => p.color === c)
-    );
+    const color = Number(room.capacity || 4) === 2 && players.length === 1
+      ? "yellow"
+      : colors.find(c => !players.some(p => p.color === c));
 
     if (!color) {
       throw Error("No player seat available.");
@@ -481,6 +494,10 @@ async function leaveRoom(returnHome = true) {
     gameUnsub();
     gameUnsub = null;
   }
+  if (chatUnsub) { chatUnsub(); chatUnsub = null; }
+  chatTimers.forEach(timer => clearTimeout(timer));
+  chatTimers.clear();
+  chatMessages.clear();
 
   if (!offlineMode && db && uid && roomId) {
     try {
@@ -536,7 +553,7 @@ function startOfflineGame() {
   const bots = [];
 
   for (let i = 0; i < count; i++) {
-    const color = colors[i + 1];
+    const color = count === 1 ? "yellow" : colors[i + 1];
 
     bots.push({
       uid: `offline-bot-${i + 1}`,
@@ -615,6 +632,11 @@ async function startGame() {
     });
   }
 
+  if (allPlayers.length === 2) {
+    allPlayers[0].color = "red";
+    allPlayers[1].color = "yellow";
+  }
+
   const state = {
     turn: 0,
     dice: null,
@@ -646,16 +668,23 @@ function enterGame() {
 
   if (gameUnsub) return;
 
+  if (chatUnsub) chatUnsub();
+  chatUnsub = onValue(ref(db, `rooms/${roomId}/chat`), snapshot => {
+    const data = snapshot.val() || {};
+    Object.values(data).slice(-30).forEach(showChatBubble);
+  });
+
   gameUnsub = onValue(
     ref(db, `rooms/${roomId}/game`),
-    snapshot => {
-      gameData = snapshot.val();
-
-      if (gameData) {
-        show("game");
-        renderGame();
-        scheduleBotTurn();
-      }
+    async snapshot => {
+      const incoming = snapshot.val();
+      if (!incoming) return;
+      const previous = gameData;
+      if (previous && !offlineMode) await animateIncomingMove(previous, incoming);
+      gameData = incoming;
+      show("game");
+      renderGame();
+      scheduleBotTurn();
     },
     error => {
       console.error(error);
@@ -666,6 +695,53 @@ function enterGame() {
   if ($("gameRoomCode")) {
     $("gameRoomCode").textContent = roomId;
   }
+}
+
+// ========================================
+// PLAYER CHAT BUBBLES
+// ========================================
+function showChatBubble(message, force = false) {
+  if (!message || !message.uid || !message.text) return;
+  const key = message.uid;
+  const previous = chatMessages.get(key);
+  if (!force && previous && previous.createdAt >= message.createdAt) return;
+  chatMessages.set(key, message);
+  const board = $("board");
+  if (!board) return;
+  let bubble = board.querySelector(`.chat-bubble[data-player="${CSS.escape(key)}"]`);
+  if (!bubble) {
+    bubble = document.createElement("div");
+    bubble.className = "chat-bubble";
+    bubble.dataset.player = key;
+    board.append(bubble);
+  }
+  const player = gameData?.players?.find(p => p.uid === key);
+  const color = player?.color || "red";
+  const anchors = {red:[17,17],green:[17,83],yellow:[83,83],blue:[83,17]};
+  const [top,left] = anchors[color] || [50,50];
+  bubble.style.top = `${top}%`;
+  bubble.style.left = `${left}%`;
+  bubble.style.borderColor = player ? playerColor(player) : "#8067ff";
+  bubble.replaceChildren();
+  const name = document.createElement("b"); name.textContent = (message.name || player?.name || "Player") + ": ";
+  const text = document.createElement("span"); text.textContent = String(message.text).slice(0,120);
+  bubble.append(name,text);
+  bubble.classList.add("visible");
+  clearTimeout(chatTimers.get(key));
+  chatTimers.set(key, setTimeout(() => { bubble.classList.remove("visible"); }, 6500));
+}
+
+async function sendChatMessage() {
+  const input = $("chatInput");
+  const text = (input?.value || "").trim().slice(0,120);
+  if (!text || !gameData) return;
+  const player = gameData.players.find(p => p.uid === uid);
+  if (!player) { toast("You are not a player in this game."); return; }
+  const message = {uid, name:player.name, text, createdAt:Date.now()};
+  if (offlineMode) showChatBubble(message);
+  else if (db && roomId) await push(ref(db, `rooms/${roomId}/chat`), message);
+  if (input) input.value = "";
+  $("chatComposer")?.classList.add("hidden");
 }
 
 // ========================================
@@ -923,6 +999,40 @@ function drawBoard() {
       cell.append(token);
     });
   });
+
+  // Reattach active speech bubbles after the board grid is rebuilt.
+  chatMessages.forEach(message => showChatBubble(message, true));
+}
+
+// Animate a move received from another online player on this device too.
+async function animateIncomingMove(previous, incoming) {
+  if (!previous?.players || !incoming?.players || !$("board")) return;
+  let changed = null;
+  for (let i = 0; i < incoming.players.length; i++) {
+    const beforePlayer = previous.players[i];
+    const afterPlayer = incoming.players[i];
+    if (!beforePlayer || !afterPlayer) continue;
+    for (let t = 0; t < 4; t++) {
+      const from = beforePlayer.tokens?.[t];
+      const to = afterPlayer.tokens?.[t];
+      if (typeof from === "number" && typeof to === "number" && to > from) {
+        changed = {playerIndex:i, tokenIndex:t, from, to};
+        break;
+      }
+    }
+    if (changed) break;
+  }
+  if (!changed) return;
+  const {playerIndex, tokenIndex, from, to} = changed;
+  const stepStart = from === -1 ? 0 : from + 1;
+  for (let step = stepStart; step <= to; step++) {
+    const frame = JSON.parse(JSON.stringify(previous));
+    frame.players[playerIndex].tokens[tokenIndex] = step;
+    gameData = frame;
+    drawBoard();
+    await delay(105);
+  }
+  gameData = incoming;
 }
 
 // ========================================
@@ -930,37 +1040,25 @@ function drawBoard() {
 // ========================================
 
 async function rollDice() {
-  if (!gameData || gameData.winner) return;
-
+  if (diceRolling || !gameData || gameData.winner) return;
   const player = currentPlayer();
+  if (!player || player.isBot || player.uid !== uid || gameData.rolled) return;
 
-  if (
-    !player ||
-    player.isBot ||
-    player.uid !== uid ||
-    gameData.rolled
-  ) return;
-
-  if ($("dice")) {
-    $("dice").classList.add("rolling");
+  diceRolling = true;
+  if ($("rollBtn")) $("rollBtn").disabled = true;
+  if ($("dice")) $("dice").classList.add("rolling");
+  try {
+    await delay(650);
+    if ($("dice")) $("dice").classList.remove("rolling");
+    if (!gameData || gameData.winner) return;
+    const current = currentPlayer();
+    if (!current || current.uid !== uid || gameData.rolled) return;
+    await processRoll(rollFairDie());
+  } finally {
+    diceRolling = false;
+    if ($("dice")) $("dice").classList.remove("rolling");
+    renderGame();
   }
-
-  await delay(650);
-
-  if ($("dice")) {
-    $("dice").classList.remove("rolling");
-  }
-
-  // Check state again after animation
-  if (!gameData || gameData.winner) return;
-
-  const current = currentPlayer();
-
-  if (!current || current.uid !== uid || gameData.rolled) return;
-
-  const dice = 1 + Math.floor(Math.random() * 6);
-
-  await processRoll(dice);
 }
 // ========================================
 // MOVE / TURN LOGIC
@@ -1065,6 +1163,32 @@ async function moveToken(playerUid, tokenIndex, botAction = false) {
   const state = cloneGame();
   const movingPlayer = state.players[state.turn];
   const newPosition = position === -1 ? 0 : position + dice;
+
+  // Animate one square at a time on the active board before committing the move.
+  if (position >= 0 && position < 52 && newPosition <= 57) {
+    const original = gameData;
+    for (let step = position + 1; step <= newPosition; step++) {
+      const frame = JSON.parse(JSON.stringify(original));
+      frame.players[frame.turn].tokens[tokenIndex] = step;
+      gameData = frame;
+      drawBoard();
+      await delay(115);
+    }
+    gameData = original;
+  } else if (position === -1) {
+    const original = gameData;
+    const frame = JSON.parse(JSON.stringify(original));
+    frame.players[frame.turn].tokens[tokenIndex] = 0;
+    gameData = frame; drawBoard(); await delay(180); gameData = original;
+  } else if (position >= 52) {
+    const original = gameData;
+    for (let step = position + 1; step <= newPosition; step++) {
+      const frame = JSON.parse(JSON.stringify(original));
+      frame.players[frame.turn].tokens[tokenIndex] = step;
+      gameData = frame; drawBoard(); await delay(125);
+    }
+    gameData = original;
+  }
   movingPlayer.tokens[tokenIndex] = newPosition;
 
   let captured = false;
@@ -1135,7 +1259,7 @@ function scheduleBotTurn() {
 
       if (!gameData.rolled) {
         await delay(450);
-        const dice = 1 + Math.floor(Math.random() * 6);
+        const dice = rollFairDie();
         await processRoll(dice);
       }
     } catch (error) {
@@ -1177,6 +1301,16 @@ bindButton("rollBtn", rollDice);
 bindButton("backHome", () => leaveRoom());
 bindButton("leaveBtn", () => leaveRoom());
 bindButton("exitGame", () => leaveRoom());
+
+bindButton("chatToggle", () => {
+  const composer = $("chatComposer");
+  composer?.classList.toggle("hidden");
+  if (!composer?.classList.contains("hidden")) $("chatInput")?.focus();
+});
+bindButton("chatSend", sendChatMessage);
+if ($("chatInput")) $("chatInput").addEventListener("keydown", event => {
+  if (event.key === "Enter") { event.preventDefault(); sendChatMessage(); }
+});
 
 bindButton("copyCode", async () => {
   if (!roomId) return;

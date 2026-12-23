@@ -796,3 +796,26 @@ footer {
 }
 
 .game-player.active b { color: #b9aaff; }
+
+
+/* In-game chat bubbles */
+.board-wrap { position: relative; }
+#board { position: relative; }
+.chat-bubble {
+  position: absolute; z-index: 20; max-width: 43%; padding: 7px 10px;
+  border: 2px solid #8067ff; border-radius: 12px; color: #10182b;
+  background: #fff; box-shadow: 0 5px 18px #0005; font-size: clamp(8px, 1.7vw, 12px);
+  line-height: 1.35; overflow-wrap: anywhere; opacity: 0; transform: translate(-50%,-12px) scale(.92);
+  pointer-events: none; transition: opacity .2s ease, transform .2s ease;
+}
+.chat-bubble.visible { opacity: 1; transform: translate(-50%,-50%) scale(1); }
+.chat-bubble b { display: block; font-size: .9em; margin-bottom: 2px; }
+.board-chat-tools { display:flex; justify-content:flex-end; align-items:center; gap:10px; margin-top:10px; }
+.chat-toggle { width:44px; height:44px; border:1px solid var(--border); border-radius:14px; color:white; background:#202c49; font-size:22px; }
+.chat-composer { display:flex; gap:8px; flex:1; max-width:440px; }
+.chat-composer input { min-width:0; flex:1; padding:11px 13px; border:1px solid var(--border); border-radius:12px; color:var(--text); background:#111a2d; }
+.chat-composer .btn { padding:10px 16px; }
+.token { transition: transform .11s ease, filter .11s ease; }
+.token:not(.selectable) { animation: tokenLand .18s ease both; }
+@keyframes tokenLand { 0% { transform:scale(.72); } 70% { transform:scale(1.12); } 100% { transform:scale(1); } }
+@media (prefers-reduced-motion: reduce) { .chat-bubble, .token { transition:none; } }
