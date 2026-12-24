@@ -178,6 +178,26 @@
             <div id="gamePlayers"></div>
           </div>
 
+          <div class="voice-card" id="voiceCard">
+            <div class="voice-card-heading">
+              <span class="eyebrow">VOICE CHAT</span>
+              <span id="voiceStatus" class="voice-status">OFF</span>
+            </div>
+            <div class="voice-controls">
+              <button id="voiceMicBtn" class="voice-control" type="button" aria-pressed="false" title="Turn microphone on or off">
+                <span class="voice-control-icon">🎙️</span>
+                <span>MIC</span>
+                <small id="voiceMicState">OFF</small>
+              </button>
+              <button id="voiceSoundBtn" class="voice-control" type="button" aria-pressed="false" title="Turn voice audio on or off">
+                <span class="voice-control-icon">🔊</span>
+                <span>SOUND</span>
+                <small id="voiceSoundState">OFF</small>
+              </button>
+            </div>
+            <p id="voiceHint" class="voice-hint">Online room voice chat. Turn on MIC to speak or SOUND to listen.</p>
+          </div>
+
           <div class="rules-note">
             CLASSIC LUDO RULES<br>
             Roll 6 to leave base · Reach home with an exact roll.

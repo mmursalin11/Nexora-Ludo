@@ -112,6 +112,13 @@ let chatUnsub = null;
 const chatTimers = new Map();
 const chatMessages = new Map();
 
+// WebRTC voice chat state (one peer connection per human in the room).
+let voiceMicOn = false;
+let voiceSoundOn = false;
+let localAudioStream = null;
+let voiceRoomId = null;
+const voicePeers = new Map();
+
 let roomData = null;
 let gameData = null;
 
@@ -296,6 +303,7 @@ function subscribeRoom() {
 
       if (roomData.status === "playing") {
         enterGame();
+        syncVoicePeers();
       }
     },
     error => {
@@ -499,6 +507,8 @@ async function leaveRoom(returnHome = true) {
   chatTimers.clear();
   chatMessages.clear();
 
+  await stopVoiceChat(true);
+
   if (!offlineMode && db && uid && roomId) {
     try {
       if (host) {
@@ -674,6 +684,8 @@ function enterGame() {
     Object.values(data).slice(-30).forEach(showChatBubble);
   });
 
+  startVoiceChat();
+
   gameUnsub = onValue(
     ref(db, `rooms/${roomId}/game`),
     async snapshot => {
@@ -695,6 +707,294 @@ function enterGame() {
   if ($("gameRoomCode")) {
     $("gameRoomCode").textContent = roomId;
   }
+}
+
+// ========================================
+// REAL-TIME VOICE CHAT (WebRTC + Firebase signaling)
+// ========================================
+function updateVoiceUi() {
+  const mic = $("voiceMicBtn");
+  const sound = $("voiceSoundBtn");
+  if (mic) {
+    mic.classList.toggle("active", voiceMicOn);
+    mic.setAttribute("aria-pressed", String(voiceMicOn));
+  }
+  if (sound) {
+    sound.classList.toggle("active", voiceSoundOn);
+    sound.setAttribute("aria-pressed", String(voiceSoundOn));
+  }
+  if ($("voiceMicState")) $("voiceMicState").textContent = voiceMicOn ? "ON" : "OFF";
+  if ($("voiceSoundState")) $("voiceSoundState").textContent = voiceSoundOn ? "ON" : "OFF";
+  if ($("voiceStatus")) $("voiceStatus").textContent = voiceMicOn ? "MIC ON" : voiceSoundOn ? "LISTENING" : "OFF";
+  if ($("voiceHint")) {
+    $("voiceHint").textContent = offlineMode
+      ? "Voice Chat is available in online rooms only."
+      : voiceMicOn && voiceSoundOn
+        ? "You can speak and hear other players."
+        : voiceMicOn
+          ? "Your microphone is on. You will not hear other players."
+          : voiceSoundOn
+            ? "Listening mode: you can hear players whose MIC is on."
+            : "Turn on MIC to speak or SOUND to listen.";
+  }
+}
+
+function applyRemoteAudioState() {
+  voicePeers.forEach(peer => {
+    if (peer.audio) {
+      peer.audio.muted = !voiceSoundOn;
+      if (voiceSoundOn) peer.audio.play().catch(() => {});
+    }
+  });
+}
+
+function voiceSignalRef(fromUid, toUid) {
+  return ref(db, `rooms/${voiceRoomId}/voice/${fromUid}/${toUid}`);
+}
+
+async function writeVoiceSignal(peerUid, field, value) {
+  if (!db || !voiceRoomId || !uid || !peerUid) return;
+  await set(ref(db, `rooms/${voiceRoomId}/voice/${uid}/${peerUid}/${field}`), value);
+}
+
+function addLocalTracksToPeer(peer) {
+  if (!localAudioStream || !peer?.pc) return;
+  const existing = peer.pc.getSenders().map(sender => sender.track).filter(Boolean);
+  localAudioStream.getAudioTracks().forEach(track => {
+    if (!existing.some(item => item.id === track.id)) {
+      peer.pc.addTrack(track, localAudioStream);
+    }
+    track.enabled = voiceMicOn;
+  });
+}
+
+function createVoicePeer(peerUid) {
+  if (!db || !voiceRoomId || !uid || peerUid === uid || voicePeers.has(peerUid)) return;
+
+  const pc = new RTCPeerConnection({
+    iceServers: [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun1.l.google.com:19302" }
+    ]
+  });
+  const peer = {
+    pc,
+    unsub: null,
+    seenCandidates: new Set(),
+    pendingCandidates: [],
+    lastOfferId: null,
+    lastAnswerId: null,
+    makingOffer: false,
+    ignoreOffer: false,
+    polite: String(uid) > String(peerUid),
+    audio: null
+  };
+  voicePeers.set(peerUid, peer);
+
+  const audio = document.createElement("audio");
+  audio.autoplay = true;
+  audio.playsInline = true;
+  audio.muted = !voiceSoundOn;
+  audio.dataset.voicePeer = peerUid;
+  audio.style.display = "none";
+  document.body.append(audio);
+  peer.audio = audio;
+
+  pc.onicecandidate = event => {
+    if (event.candidate) {
+      push(ref(db, `rooms/${voiceRoomId}/voice/${uid}/${peerUid}/candidates`), event.candidate.toJSON())
+        .catch(error => console.warn("Voice ICE write failed:", error));
+    }
+  };
+
+  pc.ontrack = event => {
+    const stream = event.streams?.[0] || new MediaStream([event.track]);
+    audio.srcObject = stream;
+    audio.muted = !voiceSoundOn;
+    if (voiceSoundOn) audio.play().catch(() => {
+      if ($("voiceHint")) $("voiceHint").textContent = "Tap SOUND again if your browser blocks audio playback.";
+    });
+  };
+
+  pc.onnegotiationneeded = async () => {
+    try {
+      peer.makingOffer = true;
+      await pc.setLocalDescription();
+      const offer = {
+        id: `${Date.now()}-${secureRandomInt(100000, 999999)}`,
+        type: pc.localDescription.type,
+        sdp: pc.localDescription.sdp
+      };
+      await writeVoiceSignal(peerUid, "offer", offer);
+    } catch (error) {
+      console.error("Voice offer error:", error);
+    } finally {
+      peer.makingOffer = false;
+    }
+  };
+
+  peer.unsub = onValue(voiceSignalRef(peerUid, uid), async snapshot => {
+    const signal = snapshot.val();
+    if (!signal || !voicePeers.has(peerUid)) return;
+
+    try {
+      if (signal.offer && signal.offer.id !== peer.lastOfferId) {
+        const offer = signal.offer;
+        const readyForOffer = !peer.makingOffer && (pc.signalingState === "stable" || peer.isSettingRemoteAnswerPending);
+        const offerCollision = !readyForOffer;
+        peer.ignoreOffer = !peer.polite && offerCollision;
+        if (!peer.ignoreOffer) {
+          if (offerCollision && peer.polite) {
+            await pc.setLocalDescription({ type: "rollback" });
+          }
+          await pc.setRemoteDescription({ type: offer.type, sdp: offer.sdp });
+          peer.lastOfferId = offer.id;
+          for (const candidate of peer.pendingCandidates.splice(0)) {
+            try { await pc.addIceCandidate(candidate); } catch (e) { console.warn("Queued ICE candidate skipped:", e); }
+          }
+          await pc.setLocalDescription();
+          await writeVoiceSignal(peerUid, "answer", {
+            id: `${offer.id}-answer`,
+            type: pc.localDescription.type,
+            sdp: pc.localDescription.sdp
+          });
+        }
+      }
+
+      if (signal.answer && signal.answer.id !== peer.lastAnswerId && pc.signalingState === "have-local-offer") {
+        await pc.setRemoteDescription({ type: signal.answer.type, sdp: signal.answer.sdp });
+        peer.lastAnswerId = signal.answer.id;
+        for (const candidate of peer.pendingCandidates.splice(0)) {
+          try { await pc.addIceCandidate(candidate); } catch (e) { console.warn("Queued ICE candidate skipped:", e); }
+        }
+      }
+
+      const candidates = signal.candidates || {};
+      for (const [candidateId, candidateData] of Object.entries(candidates)) {
+        if (peer.seenCandidates.has(candidateId)) continue;
+        peer.seenCandidates.add(candidateId);
+        const candidate = new RTCIceCandidate(candidateData);
+        if (pc.remoteDescription) {
+          try { await pc.addIceCandidate(candidate); }
+          catch (error) { if (!peer.ignoreOffer) console.warn("Voice ICE candidate error:", error); }
+        } else {
+          peer.pendingCandidates.push(candidate);
+        }
+      }
+    } catch (error) {
+      console.error("Voice signaling error:", error);
+    }
+  }, error => console.error("Voice signaling listener error:", error));
+
+  addLocalTracksToPeer(peer);
+}
+
+function syncVoicePeers() {
+  if (!roomId || offlineMode || !uid || !roomData || roomData.status !== "playing") return;
+  if (typeof RTCPeerConnection === "undefined") {
+    if ($("voiceHint")) $("voiceHint").textContent = "This browser does not support WebRTC voice chat. Update your browser.";
+    return;
+  }
+  const activeIds = new Set(Object.values(roomData.players || {}).map(player => player.uid).filter(id => id && id !== uid));
+  for (const peerUid of activeIds) createVoicePeer(peerUid);
+  for (const [peerUid, peer] of voicePeers.entries()) {
+    if (!activeIds.has(peerUid)) closeVoicePeer(peerUid, peer);
+  }
+}
+
+function closeVoicePeer(peerUid, peer) {
+  if (peer?.unsub) peer.unsub();
+  if (peer?.pc) {
+    peer.pc.ontrack = null;
+    peer.pc.onicecandidate = null;
+    peer.pc.onnegotiationneeded = null;
+    peer.pc.close();
+  }
+  if (peer?.audio) {
+    peer.audio.srcObject = null;
+    peer.audio.remove();
+  }
+  voicePeers.delete(peerUid);
+}
+
+function startVoiceChat() {
+  if (!roomId || offlineMode || !db || !uid) return;
+  if (voiceRoomId && voiceRoomId !== roomId) stopVoiceChat(false);
+  voiceRoomId = roomId;
+  syncVoicePeers();
+  updateVoiceUi();
+}
+
+async function toggleVoiceMic() {
+  if (offlineMode || !roomId || !db) {
+    toast("Voice Chat is available in online rooms only.");
+    return;
+  }
+  if (!voiceMicOn) {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      toast("This browser does not support microphone access. Open the HTTPS website in an updated browser.");
+      return;
+    }
+    try {
+      if (!localAudioStream) {
+        localAudioStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          video: false
+        });
+      }
+      voiceMicOn = true;
+      localAudioStream.getAudioTracks().forEach(track => { track.enabled = true; });
+      syncVoicePeers();
+      voicePeers.forEach(addLocalTracksToPeer);
+      updateVoiceUi();
+    } catch (error) {
+      console.error("Microphone permission error:", error);
+      toast(error?.name === "NotAllowedError" ? "Microphone permission was denied. Allow it in browser settings." : "Could not start the microphone. Check your device settings.");
+    }
+  } else {
+    voiceMicOn = false;
+    localAudioStream?.getAudioTracks().forEach(track => { track.enabled = false; });
+    updateVoiceUi();
+  }
+}
+
+async function toggleVoiceSound() {
+  if (offlineMode || !roomId || !db) {
+    toast("Voice Chat is available in online rooms only.");
+    return;
+  }
+  voiceSoundOn = !voiceSoundOn;
+  syncVoicePeers();
+  applyRemoteAudioState();
+  updateVoiceUi();
+  if (voiceSoundOn) {
+    // The button press is a user gesture, which helps mobile browsers unlock audio.
+    for (const peer of voicePeers.values()) {
+      if (peer.audio) peer.audio.play().catch(() => {});
+    }
+  }
+}
+
+async function stopVoiceChat(removeSignals = false) {
+  voiceMicOn = false;
+  voiceSoundOn = false;
+  for (const [peerUid, peer] of [...voicePeers.entries()]) closeVoicePeer(peerUid, peer);
+  if (localAudioStream) {
+    localAudioStream.getTracks().forEach(track => track.stop());
+    localAudioStream = null;
+  }
+  const oldRoom = voiceRoomId;
+  voiceRoomId = null;
+  if (removeSignals && db && oldRoom && uid) {
+    try {
+      await remove(ref(db, `rooms/${oldRoom}/voice/${uid}`));
+      const peers = Object.keys(roomData?.players || {}).filter(peerUid => peerUid !== uid);
+      await Promise.all(peers.map(peerUid => remove(ref(db, `rooms/${oldRoom}/voice/${peerUid}/${uid}`))));
+    } catch (error) {
+      console.warn("Voice signaling cleanup failed:", error);
+    }
+  }
+  updateVoiceUi();
 }
 
 // ========================================
@@ -1131,7 +1431,12 @@ async function processRoll(dice) {
     if (gameData) {
       const passed = cloneGame();
       passed.lastAction = `${player.name} has no valid move.`;
-      nextTurn(passed);
+      // A six grants another roll even when no token can legally move.
+      if (dice !== 6) nextTurn(passed);
+      else {
+        passed.rolled = false;
+        passed.dice = null;
+      }
       await saveGame(passed);
     }
     return;
@@ -1268,7 +1573,10 @@ function scheduleBotTurn() {
     } finally {
       botBusy = false;
       botTimer = null;
-      // processRoll/moveToken triggers a render and schedules the next bot turn.
+      // Clear the completed state key. A six keeps the same player and
+      // returns to the same (turn, dice=null, rolled=false) state, so the
+      // previous key must not block that player's next roll.
+      botScheduleKey = null;
       if (gameData && currentPlayer()?.isBot && !gameData.winner && !gameData.rolled) {
         scheduleBotTurn();
       }
@@ -1308,6 +1616,8 @@ bindButton("chatToggle", () => {
   if (!composer?.classList.contains("hidden")) $("chatInput")?.focus();
 });
 bindButton("chatSend", sendChatMessage);
+bindButton("voiceMicBtn", toggleVoiceMic);
+bindButton("voiceSoundBtn", toggleVoiceSound);
 if ($("chatInput")) $("chatInput").addEventListener("keydown", event => {
   if (event.key === "Enter") { event.preventDefault(); sendChatMessage(); }
 });
@@ -1365,3 +1675,5 @@ if ($("colorPreview") && $("playerColor")) {
 }
 
 show("home");
+
+updateVoiceUi();

@@ -819,3 +819,26 @@ footer {
 .token:not(.selectable) { animation: tokenLand .18s ease both; }
 @keyframes tokenLand { 0% { transform:scale(.72); } 70% { transform:scale(1.12); } 100% { transform:scale(1); } }
 @media (prefers-reduced-motion: reduce) { .chat-bubble, .token { transition:none; } }
+
+
+/* NEXORA room voice controls */
+.voice-card {
+  padding: 15px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: linear-gradient(145deg, #1b2741, #10182b);
+}
+.voice-card-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:12px; }
+.voice-status { color:var(--muted); font-size:10px; font-weight:900; letter-spacing:.8px; }
+.voice-controls { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+.voice-control {
+  min-height:88px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:5px;
+  border:1px solid var(--border); border-radius:13px; color:var(--text); background:#0d1426;
+  font-size:11px; font-weight:900; letter-spacing:.7px;
+}
+.voice-control-icon { font-size:22px; line-height:1.2; }
+.voice-control small { color:var(--muted); font-size:9px; }
+.voice-control.active { border-color:#43c995; background:#43c99518; box-shadow:0 0 0 2px #43c99515, 0 0 18px #43c99520; }
+.voice-control.active small { color:#61e5b5; }
+.voice-hint { margin:11px 0 0; color:var(--muted); font-size:10px; line-height:1.6; }
+@media (max-width:560px) { .voice-controls { gap:8px; } .voice-control { min-height:78px; } }
