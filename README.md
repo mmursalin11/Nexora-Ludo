@@ -6,26 +6,37 @@ A responsive browser Ludo game with offline play against computer players and Fi
 
 Keep these five files together in the published folder: `index.html`, `style.css`, `app.js`, `firebase-config.js`, and `README.md`.
 
-## Included improvements
+## Included features
 
-- Two-player matches place the players on opposite sides of the board.
-- Tokens move square-by-square with a short movement animation, including moves received from online opponents.
-- Online room chat displays a short-lived speech bubble beside each player's home area; offline chat is local to the current game.
-- Dice rolls use the browser Web Crypto random generator with unbiased range selection. There is no intentional player advantage or forced six.
-- Repeated taps during the dice animation are blocked.
-- Online room voice chat uses WebRTC audio with separate MIC (send audio) and SOUND (listen to other players) controls. The microphone is requested only after the player turns MIC on. Voice connections are closed when leaving the room; no audio recording is implemented.
+- Two-player matches place players on opposite sides of the board.
+- Tokens move square-by-square with movement animation, including online opponent moves.
+- Online room chat displays short-lived speech bubbles beside each player's home area.
+- Dice use browser Web Crypto for unbiased client-side rolls.
+- Online room voice chat uses WebRTC with separate MIC (send audio) and SOUND (listen only) controls.
+- Voice negotiation uses one deterministic offerer per player pair to avoid simultaneous-offer collisions. A bidirectional audio transceiver is created before negotiation, so either player can turn MIC on later without renegotiating.
+- Old outgoing signaling data is cleared when a peer connection is initialized; incoming ICE candidates are queued until a remote description is available.
+- Voice connections and microphone tracks are closed when leaving the room. No audio recording is implemented.
 
 ## Firebase setup
 
 1. In Firebase Console, open **Authentication → Sign-in method** and enable **Anonymous**.
-2. Create or open a **Realtime Database** in the same Firebase project.
-3. Confirm `databaseURL` in `firebase-config.js` matches the Realtime Database URL shown in Firebase Console.
-4. Database rules must allow authenticated room members to read/write the relevant room data, including the `rooms/{roomId}/voice` signaling paths. Broad prototype rules are not suitable for a public launch.
-5. Voice Chat requires a modern browser, HTTPS (GitHub Pages already uses HTTPS), and microphone permission. Offline-vs-computer games do not use Voice Chat.
-6. This starter uses public STUN servers for peer discovery. Some mobile networks, carrier NATs, school/work Wi-Fi, or strict firewalls may require a TURN relay server for reliable voice connections. Add a private TURN service before a public launch; do not put TURN credentials in public source code.
+2. Use the same Firebase project for Authentication and Realtime Database.
+3. Confirm `databaseURL` in `firebase-config.js` matches the database URL in Firebase Console.
+4. Database rules must allow authenticated room members to read/write the relevant room data, including `rooms/{roomId}/voice` signaling paths. Do not make the database publicly writable for a public launch.
+5. Voice Chat requires a modern browser, HTTPS (GitHub Pages provides HTTPS), and microphone permission. Offline-vs-computer games do not use Voice Chat.
+6. This version includes public STUN servers. STUN does not guarantee connectivity on every mobile carrier or Wi-Fi network. If two devices still cannot connect, configure a TURN relay service and add its URL/username/credential to the `iceServers` array in `app.js`. Keep TURN credentials private; do not publish permanent secrets in a public repository. A production app should issue short-lived TURN credentials from a trusted backend.
 
-**Fairness note:** Web Crypto provides unbiased client-side dice randomness. Because this prototype still generates rolls in the browser and trusts client game updates, it is not cheat-proof against a modified client. A public competitive release should move dice generation and move validation to trusted server-side code and enforce per-room membership in database rules.
+## MIC and SOUND behavior
 
-## Publish on GitHub Pages
+- MIC ON + SOUND ON: speak and hear other players.
+- MIC ON + SOUND OFF: speak, but do not hear other players.
+- MIC OFF + SOUND ON: listen only.
+- MIC OFF + SOUND OFF: voice audio is disabled.
 
-Upload or replace the five files in the repository root, then enable **Settings → Pages → Deploy from a branch → main → / (root)**. Refresh the published website after deployment.
+## Publish
+
+Upload/replace the five files in the repository root and wait for GitHub Pages to deploy. Test with two separate devices in the same online room. Allow microphone permission on the device speaking and tap SOUND on the listening device to unlock browser audio.
+
+## Limitations
+
+The source has been syntax-checked and the signaling logic has been statically reviewed. It has not been validated in a live two-device call in this environment. Some networks require TURN. Browser-side dice and game updates are not cheat-proof against a modified client; a competitive public release needs server-authoritative game logic and strict per-room membership rules.

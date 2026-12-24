@@ -758,23 +758,37 @@ async function writeVoiceSignal(peerUid, field, value) {
 }
 
 function addLocalTracksToPeer(peer) {
-  if (!localAudioStream || !peer?.pc) return;
-  const existing = peer.pc.getSenders().map(sender => sender.track).filter(Boolean);
-  localAudioStream.getAudioTracks().forEach(track => {
-    if (!existing.some(item => item.id === track.id)) {
-      peer.pc.addTrack(track, localAudioStream);
-    }
-    track.enabled = voiceMicOn;
+  if (!peer?.audioSender) return;
+  const track = localAudioStream?.getAudioTracks?.()[0] || null;
+  if (track) track.enabled = voiceMicOn;
+  // A sendrecv transceiver is created before negotiation, so turning MIC on
+  // later only replaces its track and does not trigger a second offer.
+  peer.audioSender.replaceTrack(voiceMicOn ? track : null).catch(error => {
+    console.warn("Voice microphone track update failed:", error);
   });
 }
 
-function createVoicePeer(peerUid) {
+async function flushVoiceCandidates(peer) {
+  if (!peer?.pc?.remoteDescription) return;
+  for (const candidate of peer.pendingCandidates.splice(0)) {
+    try {
+      await peer.pc.addIceCandidate(candidate);
+    } catch (error) {
+      console.warn("Queued voice ICE candidate could not be added:", error);
+    }
+  }
+}
+
+async function createVoicePeer(peerUid) {
   if (!db || !voiceRoomId || !uid || peerUid === uid || voicePeers.has(peerUid)) return;
 
   const pc = new RTCPeerConnection({
     iceServers: [
       { urls: "stun:stun.l.google.com:19302" },
       { urls: "stun:stun1.l.google.com:19302" }
+      // For networks that block direct peer connections, add a TURN server
+      // here using credentials from a trusted TURN provider. STUN alone cannot
+      // guarantee connectivity on every mobile carrier/Wi-Fi network.
     ]
   });
   const peer = {
@@ -782,14 +796,21 @@ function createVoicePeer(peerUid) {
     unsub: null,
     seenCandidates: new Set(),
     pendingCandidates: [],
-    lastOfferId: null,
+    localOfferId: null,
     lastAnswerId: null,
-    makingOffer: false,
-    ignoreOffer: false,
-    polite: String(uid) > String(peerUid),
-    audio: null
+    processingSignal: Promise.resolve(),
+    audioSender: null,
+    audio: null,
+    ready: false,
+    closed: false
   };
   voicePeers.set(peerUid, peer);
+
+  // One deterministic offerer per pair prevents simultaneous-offer glare.
+  // The transceiver is bidirectional, so either player can speak after setup.
+  const isOfferer = String(uid) < String(peerUid);
+  const transceiver = pc.addTransceiver("audio", { direction: "sendrecv" });
+  peer.audioSender = transceiver.sender;
 
   const audio = document.createElement("audio");
   audio.autoplay = true;
@@ -800,93 +821,99 @@ function createVoicePeer(peerUid) {
   document.body.append(audio);
   peer.audio = audio;
 
-  pc.onicecandidate = event => {
-    if (event.candidate) {
-      push(ref(db, `rooms/${voiceRoomId}/voice/${uid}/${peerUid}/candidates`), event.candidate.toJSON())
-        .catch(error => console.warn("Voice ICE write failed:", error));
-    }
-  };
+  try {
+    // Clear this client's old outgoing offer/answer/candidate set so a reload
+    // cannot accidentally reuse stale SDP or ICE candidates from an old call.
+    await remove(voiceSignalRef(uid, peerUid));
+    if (peer.closed || voicePeers.get(peerUid) !== peer) return;
 
-  pc.ontrack = event => {
-    const stream = event.streams?.[0] || new MediaStream([event.track]);
-    audio.srcObject = stream;
-    audio.muted = !voiceSoundOn;
-    if (voiceSoundOn) audio.play().catch(() => {
-      if ($("voiceHint")) $("voiceHint").textContent = "Tap SOUND again if your browser blocks audio playback.";
-    });
-  };
+    pc.onicecandidate = event => {
+      if (event.candidate && voiceRoomId && uid) {
+        push(ref(db, `rooms/${voiceRoomId}/voice/${uid}/${peerUid}/candidates`), event.candidate.toJSON())
+          .catch(error => console.warn("Voice ICE write failed:", error));
+      }
+    };
 
-  pc.onnegotiationneeded = async () => {
-    try {
-      peer.makingOffer = true;
-      await pc.setLocalDescription();
-      const offer = {
-        id: `${Date.now()}-${secureRandomInt(100000, 999999)}`,
-        type: pc.localDescription.type,
-        sdp: pc.localDescription.sdp
-      };
-      await writeVoiceSignal(peerUid, "offer", offer);
-    } catch (error) {
-      console.error("Voice offer error:", error);
-    } finally {
-      peer.makingOffer = false;
-    }
-  };
+    pc.ontrack = event => {
+      const stream = event.streams?.[0] || new MediaStream([event.track]);
+      audio.srcObject = stream;
+      audio.muted = !voiceSoundOn;
+      if (voiceSoundOn) audio.play().catch(() => {
+        if ($("voiceHint")) $("voiceHint").textContent = "Tap SOUND again if your browser blocks audio playback.";
+      });
+    };
 
-  peer.unsub = onValue(voiceSignalRef(peerUid, uid), async snapshot => {
-    const signal = snapshot.val();
-    if (!signal || !voicePeers.has(peerUid)) return;
+    peer.unsub = onValue(voiceSignalRef(peerUid, uid), snapshot => {
+      // Serialize Firebase callbacks; offer/answer and ICE must be applied in order.
+      peer.processingSignal = peer.processingSignal.then(async () => {
+        const signal = snapshot.val();
+        if (!signal || peer.closed || voicePeers.get(peerUid) !== peer) return;
 
-    try {
-      if (signal.offer && signal.offer.id !== peer.lastOfferId) {
-        const offer = signal.offer;
-        const readyForOffer = !peer.makingOffer && (pc.signalingState === "stable" || peer.isSettingRemoteAnswerPending);
-        const offerCollision = !readyForOffer;
-        peer.ignoreOffer = !peer.polite && offerCollision;
-        if (!peer.ignoreOffer) {
-          if (offerCollision && peer.polite) {
-            await pc.setLocalDescription({ type: "rollback" });
+        if (!isOfferer && signal.offer && signal.offer.id !== peer.lastOfferId) {
+          const offer = signal.offer;
+          if (offer.type !== "offer" || typeof offer.sdp !== "string") return;
+          if (pc.signalingState !== "stable") {
+            console.warn("Ignoring a voice offer while signaling is not stable:", pc.signalingState);
+            return;
           }
-          await pc.setRemoteDescription({ type: offer.type, sdp: offer.sdp });
+          await pc.setRemoteDescription({ type: "offer", sdp: offer.sdp });
           peer.lastOfferId = offer.id;
-          for (const candidate of peer.pendingCandidates.splice(0)) {
-            try { await pc.addIceCandidate(candidate); } catch (e) { console.warn("Queued ICE candidate skipped:", e); }
-          }
-          await pc.setLocalDescription();
+          await flushVoiceCandidates(peer);
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
           await writeVoiceSignal(peerUid, "answer", {
             id: `${offer.id}-answer`,
             type: pc.localDescription.type,
             sdp: pc.localDescription.sdp
           });
         }
-      }
 
-      if (signal.answer && signal.answer.id !== peer.lastAnswerId && pc.signalingState === "have-local-offer") {
-        await pc.setRemoteDescription({ type: signal.answer.type, sdp: signal.answer.sdp });
-        peer.lastAnswerId = signal.answer.id;
-        for (const candidate of peer.pendingCandidates.splice(0)) {
-          try { await pc.addIceCandidate(candidate); } catch (e) { console.warn("Queued ICE candidate skipped:", e); }
+        if (isOfferer && signal.answer && signal.answer.id !== peer.lastAnswerId) {
+          const answer = signal.answer;
+          if (answer.type !== "answer" || typeof answer.sdp !== "string") {
+            console.warn("Received an invalid WebRTC answer type:", answer.type);
+            return;
+          }
+          if (peer.localOfferId && answer.id === `${peer.localOfferId}-answer` && pc.signalingState === "have-local-offer") {
+            await pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+            peer.lastAnswerId = answer.id;
+            await flushVoiceCandidates(peer);
+          }
         }
-      }
 
-      const candidates = signal.candidates || {};
-      for (const [candidateId, candidateData] of Object.entries(candidates)) {
-        if (peer.seenCandidates.has(candidateId)) continue;
-        peer.seenCandidates.add(candidateId);
-        const candidate = new RTCIceCandidate(candidateData);
-        if (pc.remoteDescription) {
-          try { await pc.addIceCandidate(candidate); }
-          catch (error) { if (!peer.ignoreOffer) console.warn("Voice ICE candidate error:", error); }
-        } else {
-          peer.pendingCandidates.push(candidate);
+        const candidates = signal.candidates || {};
+        for (const [candidateId, candidateData] of Object.entries(candidates)) {
+          if (peer.seenCandidates.has(candidateId)) continue;
+          peer.seenCandidates.add(candidateId);
+          const candidate = new RTCIceCandidate(candidateData);
+          if (pc.remoteDescription) {
+            try { await pc.addIceCandidate(candidate); }
+            catch (error) { console.warn("Voice ICE candidate error:", error); }
+          } else {
+            peer.pendingCandidates.push(candidate);
+          }
         }
-      }
-    } catch (error) {
-      console.error("Voice signaling error:", error);
+      }).catch(error => console.error("Voice signaling error:", error));
+    }, error => console.error("Voice signaling listener error:", error));
+
+    addLocalTracksToPeer(peer);
+    peer.ready = true;
+
+    if (isOfferer) {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      peer.localOfferId = `${Date.now()}-${secureRandomInt(100000, 999999)}`;
+      await writeVoiceSignal(peerUid, "offer", {
+        id: peer.localOfferId,
+        type: pc.localDescription.type,
+        sdp: pc.localDescription.sdp
+      });
     }
-  }, error => console.error("Voice signaling listener error:", error));
-
-  addLocalTracksToPeer(peer);
+  } catch (error) {
+    console.error("Could not initialize voice peer:", error);
+    if ($("voiceHint")) $("voiceHint").textContent = "Voice connection setup failed. Please leave and rejoin the room.";
+    closeVoicePeer(peerUid, peer);
+  }
 }
 
 function syncVoicePeers() {
@@ -903,18 +930,19 @@ function syncVoicePeers() {
 }
 
 function closeVoicePeer(peerUid, peer) {
-  if (peer?.unsub) peer.unsub();
-  if (peer?.pc) {
+  if (!peer) return;
+  peer.closed = true;
+  if (peer.unsub) peer.unsub();
+  if (peer.pc) {
     peer.pc.ontrack = null;
     peer.pc.onicecandidate = null;
-    peer.pc.onnegotiationneeded = null;
     peer.pc.close();
   }
-  if (peer?.audio) {
+  if (peer.audio) {
     peer.audio.srcObject = null;
     peer.audio.remove();
   }
-  voicePeers.delete(peerUid);
+  if (voicePeers.get(peerUid) === peer) voicePeers.delete(peerUid);
 }
 
 function startVoiceChat() {
@@ -932,7 +960,7 @@ async function toggleVoiceMic() {
   }
   if (!voiceMicOn) {
     if (!navigator.mediaDevices?.getUserMedia) {
-      toast("This browser does not support microphone access. Open the HTTPS website in an updated browser.");
+      toast("Microphone access needs HTTPS and a supported browser.");
       return;
     }
     try {
@@ -954,6 +982,7 @@ async function toggleVoiceMic() {
   } else {
     voiceMicOn = false;
     localAudioStream?.getAudioTracks().forEach(track => { track.enabled = false; });
+    voicePeers.forEach(addLocalTracksToPeer);
     updateVoiceUi();
   }
 }
@@ -968,7 +997,7 @@ async function toggleVoiceSound() {
   applyRemoteAudioState();
   updateVoiceUi();
   if (voiceSoundOn) {
-    // The button press is a user gesture, which helps mobile browsers unlock audio.
+    // User gesture unlocks mobile-browser audio playback where supported.
     for (const peer of voicePeers.values()) {
       if (peer.audio) peer.audio.play().catch(() => {});
     }
@@ -988,7 +1017,7 @@ async function stopVoiceChat(removeSignals = false) {
   if (removeSignals && db && oldRoom && uid) {
     try {
       await remove(ref(db, `rooms/${oldRoom}/voice/${uid}`));
-      const peers = Object.keys(roomData?.players || {}).filter(peerUid => peerUid !== uid);
+      const peers = Object.values(roomData?.players || {}).map(player => player.uid).filter(peerUid => peerUid && peerUid !== uid);
       await Promise.all(peers.map(peerUid => remove(ref(db, `rooms/${oldRoom}/voice/${peerUid}/${uid}`))));
     } catch (error) {
       console.warn("Voice signaling cleanup failed:", error);
