@@ -763,8 +763,11 @@ function addLocalTracksToPeer(peer) {
   if (track) track.enabled = voiceMicOn;
   // A sendrecv transceiver is created before negotiation, so turning MIC on
   // later only replaces its track and does not trigger a second offer.
-  peer.audioSender.replaceTrack(voiceMicOn ? track : null).catch(error => {
+  peer.audioSender.replaceTrack(voiceMicOn ? track : null).then(() => {
+    console.info("Voice microphone sender updated:", voiceMicOn && !!track);
+  }).catch(error => {
     console.warn("Voice microphone track update failed:", error);
+    if ($("voiceHint")) $("voiceHint").textContent = "Microphone could not be connected to the voice call. Leave and rejoin the room.";
   });
 }
 
@@ -811,11 +814,15 @@ async function createVoicePeer(peerUid) {
   const isOfferer = String(uid) < String(peerUid);
   const transceiver = pc.addTransceiver("audio", { direction: "sendrecv" });
   peer.audioSender = transceiver.sender;
+  console.info("Voice audio transceiver ready for", peerUid, transceiver.direction);
 
   const audio = document.createElement("audio");
   audio.autoplay = true;
   audio.playsInline = true;
+  audio.setAttribute("autoplay", "");
+  audio.setAttribute("playsinline", "");
   audio.muted = !voiceSoundOn;
+  audio.volume = 1;
   audio.dataset.voicePeer = peerUid;
   audio.style.display = "none";
   document.body.append(audio);
@@ -835,12 +842,49 @@ async function createVoicePeer(peerUid) {
     };
 
     pc.ontrack = event => {
-      const stream = event.streams?.[0] || new MediaStream([event.track]);
+      // Some mobile browsers deliver an audio track without a populated
+      // event.streams array. Always construct a playable stream in that case.
+      let stream = event.streams && event.streams[0];
+      if (!stream) {
+        stream = peer.remoteStream || new MediaStream();
+        peer.remoteStream = stream;
+        if (!stream.getTracks().some(track => track.id === event.track.id)) {
+          stream.addTrack(event.track);
+        }
+      }
       audio.srcObject = stream;
+      audio.autoplay = true;
+      audio.playsInline = true;
+      audio.volume = 1;
       audio.muted = !voiceSoundOn;
-      if (voiceSoundOn) audio.play().catch(() => {
-        if ($("voiceHint")) $("voiceHint").textContent = "Tap SOUND again if your browser blocks audio playback.";
-      });
+      if (voiceSoundOn) {
+        audio.play().catch(error => {
+          console.warn("Remote voice playback was blocked:", error);
+          if ($("voiceHint")) $("voiceHint").textContent = "Audio received, but playback was blocked. Tap SOUND OFF, then ON again.";
+        });
+      }
+      console.info("Remote voice audio track received from", peerUid, event.track.readyState);
+    };
+
+    // Surface connection failures in the UI instead of silently showing MIC ON.
+    pc.oniceconnectionstatechange = () => {
+      const state = pc.iceConnectionState;
+      console.info("Voice ICE state", peerUid, state);
+      if (state === "failed") {
+        if ($("voiceHint")) $("voiceHint").textContent = "Voice network connection failed. This network may require a TURN server.";
+      } else if (state === "connected" || state === "completed") {
+        if ($("voiceHint")) $("voiceHint").textContent = voiceSoundOn
+          ? "Voice connected. You can hear other players."
+          : "Voice connected. Turn SOUND on to listen.";
+      } else if (state === "disconnected") {
+        if ($("voiceHint")) $("voiceHint").textContent = "Voice connection interrupted. Checking network...";
+      }
+    };
+    pc.onconnectionstatechange = () => {
+      console.info("Voice peer connection", peerUid, pc.connectionState);
+      if (pc.connectionState === "failed" && $("voiceHint")) {
+        $("voiceHint").textContent = "Voice connection failed. A TURN server may be needed for this network.";
+      }
     };
 
     peer.unsub = onValue(voiceSignalRef(peerUid, uid), snapshot => {
@@ -971,7 +1015,9 @@ async function toggleVoiceMic() {
         });
       }
       voiceMicOn = true;
-      localAudioStream.getAudioTracks().forEach(track => { track.enabled = true; });
+      const audioTracks = localAudioStream.getAudioTracks();
+      audioTracks.forEach(track => { track.enabled = true; });
+      console.info("Local microphone ready:", audioTracks.map(track => ({ enabled: track.enabled, state: track.readyState })));
       syncVoicePeers();
       voicePeers.forEach(addLocalTracksToPeer);
       updateVoiceUi();
